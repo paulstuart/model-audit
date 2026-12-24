@@ -97,7 +97,7 @@ func applySuggestions(arts []*Artifact, sugg []suggestion) (rejected int) {
 			continue
 		}
 		a.Delete, a.FromAI = true, true
-		a.Reason = fmt.Sprintf("AI: superseded by %s: %s", s.Better, s.Reason)
+		a.Why, a.Other, a.Comment = "superseded-by", s.Better, "AI: "+s.Reason
 	}
 	return rejected
 }

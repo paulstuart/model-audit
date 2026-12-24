@@ -128,8 +128,8 @@ func TestSuggestionGuardrails(t *testing.T) {
 func TestScript(t *testing.T) {
 	u, _ := url.Parse("http://box:9000")
 	s := string(script([]*Artifact{
-		{IDs: []string{"it's; rm x"}, Delete: true, Reason: "why"},
-		{IDs: []string{"ai"}, Delete: true, FromAI: true, Reason: "line\nrm -rf x"},
+		{IDs: []string{"it's; rm x"}, Delete: true, Why: "covered-by", Other: "x"},
+		{IDs: []string{"ai"}, Delete: true, FromAI: true, Comment: "line\nrm -rf x"},
 		{IDs: []string{"kept"}},
 	}, u))
 	for _, want := range []string{"LEMONADE_HOST='box' LEMONADE_PORT='9000'",
@@ -143,5 +143,54 @@ func TestScript(t *testing.T) {
 	}
 	if out, err := exec.Command("sh", "-c", s).CombinedOutput(); err == nil {
 		t.Errorf("script ran without --yes: %s", out)
+	}
+}
+
+func TestTable(t *testing.T) {
+	arts := []*Artifact{
+		{IDs: []string{"plain"}, Why: "best-in-family"},
+		{IDs: []string{"tuned"}, Origin: "t/x", DerivedFrom: "org/y", Summary: "a\tb\nc", Protected: true, Why: "loaded"},
+		{IDs: []string{"lost"}, Why: "best-in-family", CardError: "404"},
+		{IDs: []string{"ai"}, Delete: true, FromAI: true, Why: "superseded-by", Other: "new", Comment: "AI: newer"},
+		{IDs: []string{"one", "two"}, Delete: true, SizeGB: 5, Why: "covered-by", Other: "best", Comment: "Q4_0 -> Q8_0"},
+	}
+	want := `ACTION   GB   MODEL  WHY             OTHER  COMMENT
+delete   5.0  one    covered-by      best   Q4_0 -> Q8_0
+delete   -    two    same-weights    one    -
+suggest  -    ai     superseded-by   new    AI: newer
+keep     -    tuned  based-on        org/y  loaded; a b c
+keep     -    lost   best-in-family  -      no lineage: 404
+`
+	if got := string(table(arts, false, 0)); got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
+	if got := string(table(arts, true, 0)); !strings.Contains(got, "plain") {
+		t.Errorf("-all omits kept models:\n%s", got)
+	}
+	narrow := string(table(arts, false, 60))
+	if !strings.Contains(narrow, "  best\n        Q4_0 -> Q8_0\n") || strings.Contains(narrow, "COMMENT") {
+		t.Errorf("comments not moved below their rows:\n%s", narrow)
+	}
+	if wide := string(table(arts, false, 200)); wide != want {
+		t.Errorf("a wide terminal changed the table:\n%s", wide)
+	}
+	for _, l := range strings.Split(string(table(arts, true, 30)), "\n") {
+		if len([]rune(l)) > 30 {
+			t.Errorf("line too long: %q", l)
+		}
+	}
+}
+
+func TestCompare(t *testing.T) {
+	a := &Artifact{Quant: "Q4_0", Context: 131072, SizeGB: 5}
+	b := &Artifact{Quant: "Q8_0", Context: 262144, SizeGB: 9, Capabilities: []string{"mtp"}}
+	if got, want := compare(a, b), "Q4_0 -> Q8_0; context 128k -> 256k; adds mtp; kept one is 9.0 GB"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+func TestTruncateKeepsIndent(t *testing.T) {
+	if got, want := truncate("    ab cdef", 8), "    ab…"; got != want {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }

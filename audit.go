@@ -94,15 +94,28 @@ type Artifact struct {
 	Protected    bool     `json:"protected,omitempty"`
 	Delete       bool     `json:"delete"`
 	FromAI       bool     `json:"from_ai,omitempty"`
-	Reason       string   `json:"reason"`
+	Why          string   `json:"why"`             // one word, such as "covered-by"
+	Other        string   `json:"other,omitempty"` // the model Why refers to
+	Comment      string   `json:"comment,omitempty"`
 
 	// From the checkpoint and, with -cards, the model card.
 	Repo        string `json:"repo,omitempty"`
 	Origin      string `json:"origin,omitempty"`       // model this is a packaging of
 	DerivedFrom string `json:"derived_from,omitempty"` // differently named model it builds on
 	Summary     string `json:"summary,omitempty"`
+	CardError   string `json:"card_error,omitempty"`
 
 	bits float64
+}
+
+func (a *Artifact) action() string {
+	switch {
+	case a.FromAI:
+		return "suggest"
+	case a.Delete:
+		return "delete"
+	}
+	return "keep"
 }
 
 // modified reports whether someone other than the base model's publisher made
@@ -154,9 +167,9 @@ func collect(models []Model, loaded map[string]bool) []*Artifact {
 		}
 		switch {
 		case loaded[m.ID]:
-			a.Protected, a.Reason = true, "loaded"
+			a.Protected, a.Why = true, "loaded"
 		case inCollection[m.ID] && !a.Protected:
-			a.Protected, a.Reason = true, "used by a collection"
+			a.Protected, a.Why = true, "in-collection"
 		}
 	}
 	for _, a := range out {
@@ -180,6 +193,32 @@ func covers(a, b *Artifact, ignoreRecipe bool) bool {
 		a.Context >= b.Context &&
 		superset(a.Capabilities, b.Capabilities) &&
 		(ignoreRecipe || superset(a.Recipes, b.Recipes))
+}
+
+// compare describes what replacing a with the kept model b changes.
+func compare(a, b *Artifact) string {
+	var s []string
+	if a.Quant == b.Quant {
+		s = append(s, "same quant "+a.Quant)
+	} else {
+		s = append(s, a.Quant+" -> "+b.Quant)
+	}
+	if b.Context > a.Context && a.Context > 0 {
+		s = append(s, fmt.Sprintf("context %dk -> %dk", a.Context/1024, b.Context/1024))
+	}
+	var gained []string
+	for _, c := range b.Capabilities {
+		if !slices.Contains(a.Capabilities, c) {
+			gained = append(gained, c)
+		}
+	}
+	if len(gained) > 0 {
+		s = append(s, "adds "+strings.Join(gained, ", "))
+	}
+	if a.SizeGB > 0 && b.SizeGB > 0 {
+		s = append(s, fmt.Sprintf("kept one is %.1f GB", b.SizeGB))
+	}
+	return strings.Join(s, "; ")
 }
 
 // analyze marks an artifact for deletion only when a kept artifact of the same
@@ -213,14 +252,15 @@ func analyze(arts []*Artifact, ignoreRecipe bool) {
 		case a.Protected:
 		case i >= 0:
 			a.Delete = true
-			a.Reason = fmt.Sprintf("covered by %s (%s)", siblings[i].IDs[0], siblings[i].Quant)
+			a.Why, a.Other = "covered-by", siblings[i].IDs[0]
+			a.Comment = compare(a, siblings[i])
 			continue
 		case a.bits == 0:
-			a.Reason = "unknown quant, not compared"
+			a.Why, a.Comment = "not-compared", "unknown quantization"
 		case len(siblings) == 0:
-			a.Reason = "best of its family"
+			a.Why = "best-in-family"
 		default:
-			a.Reason = "no kept sibling matches its quality, context, capabilities and engine"
+			a.Why, a.Comment = "not-covered", "no kept sibling matches its quant, context, capabilities and engine"
 		}
 		kept[a.Family] = append(siblings, a)
 	}

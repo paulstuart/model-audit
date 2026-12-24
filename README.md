@@ -1,6 +1,6 @@
 # model-audit
 
-Finds redundant models on a [Lemonade](https://lemonade-server.ai) server and writes a shell script of delete commands for you to review. It never deletes anything itself.
+Finds redundant models on a [Lemonade](https://lemonade-server.ai) server and lists them, or writes a shell script of delete commands for you to review. It never deletes anything itself.
 
 ## Usage
 
@@ -8,16 +8,18 @@ Finds redundant models on a [Lemonade](https://lemonade-server.ai) server and wr
 go install github.com/paulstuart/model-audit@latest
 
 export LEMONADE_API_KEY=...   # if your server requires one
-model-audit                   # prints a summary, writes delete-obsolete.sh
-$EDITOR delete-obsolete.sh    # remove anything you want to keep
-./delete-obsolete.sh --yes    # refuses to run without --yes
+model-audit                   # print a table
+model-audit -out cleanup.sh   # write the delete script
+$EDITOR cleanup.sh            # remove anything you want to keep
+./cleanup.sh --yes            # refuses to run without --yes
 ```
 
 | Flag | Default | Purpose |
 | --- | --- | --- |
 | `-base-url` | `http://localhost:13305` | Server to audit; the script deletes from the same host and port |
-| `-out` | `delete-obsolete.sh` | Script to write |
-| `-json` | | Also write every verdict, including the reason for keeping a model |
+| `-out` | | Write the delete script to this file instead of printing a table |
+| `-json` | | Write every verdict to this file instead of printing a table |
+| `-all` | `false` | Include every kept model in the table |
 | `-ignore-recipe` | `false` | Let a model on one engine (recipe) replace one on another |
 | `-ai` | | Ask this already loaded model for cross-family suggestions |
 | `-cards` | `false` | Read model cards for lineage and purpose |
@@ -25,6 +27,28 @@ $EDITOR delete-obsolete.sh    # remove anything you want to keep
 | `-timeout` | `10m` | Overall time limit |
 
 The generated script needs the `lemonade` CLI.
+
+### Output
+
+Results go to stdout and commentary, such as totals and warnings, goes to stderr. Use `-` as the file name to send the script or JSON to stdout:
+
+```sh
+model-audit 2>/dev/null | awk '$1 == "delete" { print $3 }'
+model-audit -json - | jq -r '.[] | select(.delete) | .ids[]'
+```
+
+The table has one row per registration:
+
+| Column | Content |
+| --- | --- |
+| `ACTION` | `delete`, `suggest` (from the AI pass) or `keep` |
+| `GB` | Size, or `-` if unknown or already counted on the row above |
+| `MODEL` | Name to use with `lemonade` |
+| `WHY` | One word, such as `covered-by`, `same-weights`, `based-on` or `loaded` |
+| `OTHER` | The model that `WHY` refers to |
+| `COMMENT` | What a replacement changes, a card's description, or a problem reading the card |
+
+Only `COMMENT` contains spaces, so the other columns can be split on whitespace. On a terminal, lines are cut to fit, and a narrow one shows each comment below its row. Piped output is always complete, with one line per row.
 
 ## How it decides
 
@@ -43,7 +67,7 @@ These are never marked:
 - models with an unrecognized quantization
 - cloud models and files in an extra models directory, which are left out of the audit
 
-Registrations that use the same weights are kept or deleted together. Lemonade keeps a file while another downloaded model needs it, so deleting only one of them frees no space. The summary lists them as `shared`.
+Registrations that use the same weights are kept or deleted together. Lemonade keeps a file while another downloaded model needs it, so deleting only one of them frees no space. The table marks them `same-weights`.
 
 Sizes come from the server and are upper bounds: auxiliary files such as a vision projector may be shared with a model you keep.
 

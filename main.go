@@ -1,5 +1,8 @@
-// model-audit finds redundant models on a Lemonade server and writes a shell
-// script of delete commands for review. It never deletes anything itself.
+// model-audit finds redundant models on a Lemonade server. It prints them as a
+// table, or writes a shell script of delete commands or a JSON report. It never
+// deletes anything itself.
+//
+// Results go to stdout or the named files; commentary goes to stderr.
 //
 // The API key, if any, is read from LEMONADE_API_KEY.
 package main
@@ -9,6 +12,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"net/http"
@@ -16,7 +20,10 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"text/tabwriter"
 	"time"
+
+	"golang.org/x/term"
 )
 
 func main() {
@@ -30,8 +37,9 @@ func main() {
 
 func run(ctx context.Context) error {
 	base := flag.String("base-url", "http://localhost:13305", "Lemonade base URL")
-	out := flag.String("out", "delete-obsolete.sh", "script to write")
-	jsonOut := flag.String("json", "", "also write every verdict to this JSON file")
+	out := flag.String("out", "", "write the delete script to this file instead of printing a table (- for stdout)")
+	jsonOut := flag.String("json", "", "write every verdict as JSON to this file instead of printing a table (- for stdout)")
+	all := flag.Bool("all", false, "include every kept model in the table")
 	ignoreRecipe := flag.Bool("ignore-recipe", false, "let a model on one engine replace one on another")
 	aiModel := flag.String("ai", "", "ask this already loaded model for cross-family suggestions")
 	cards := flag.Bool("cards", false, "read model cards for lineage and purpose, fetching missing ones from Hugging Face")
@@ -40,6 +48,9 @@ func run(ctx context.Context) error {
 	flag.Parse()
 	if flag.NArg() > 0 {
 		return fmt.Errorf("unexpected argument %q", flag.Arg(0))
+	}
+	if *out == "-" && *jsonOut == "-" {
+		return errors.New("-out and -json can't both write to stdout")
 	}
 	u, err := url.Parse(*base)
 	if err != nil {
@@ -78,9 +89,7 @@ func run(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if n := addCards(ctx, store, arts); n > 0 {
-			fmt.Printf("card or lineage unavailable for %d model(s); see \"origin\" in the -json report\n", n)
-		}
+		addCards(ctx, store, arts)
 	}
 	analyze(arts, *ignoreRecipe)
 	if *aiModel != "" {
@@ -94,24 +103,45 @@ func run(ctx context.Context) error {
 			return fmt.Errorf("AI pass: %w", err)
 		}
 		if rejected > 0 {
-			fmt.Printf("ignored %d AI suggestion(s) that failed the guardrails\n", rejected)
+			fmt.Fprintf(os.Stderr, "ignored %d AI suggestion(s) that failed the guardrails\n", rejected)
 		}
 	}
 
-	if err := os.WriteFile(*out, script(arts, u), 0o755); err != nil {
-		return err
+	if *out != "" {
+		if err := writeOutput(*out, script(arts, u), 0o755); err != nil {
+			return err
+		}
 	}
 	if *jsonOut != "" {
 		b, err := json.MarshalIndent(arts, "", "  ")
 		if err != nil {
 			return err
 		}
-		if err := os.WriteFile(*jsonOut, append(b, '\n'), 0o644); err != nil {
+		if err := writeOutput(*jsonOut, append(b, '\n'), 0o644); err != nil {
 			return err
 		}
 	}
-	summarize(arts, *out)
+	if *out == "" && *jsonOut == "" {
+		width := 0 // unlimited, so that piped output is complete
+		if fd := int(os.Stdout.Fd()); term.IsTerminal(fd) {
+			if w, _, err := term.GetSize(fd); err == nil {
+				width = w
+			}
+		}
+		if err := writeOutput("-", table(arts, *all, width), 0); err != nil {
+			return err
+		}
+	}
+	fmt.Fprintln(os.Stderr, totals(arts))
 	return nil
+}
+
+func writeOutput(name string, b []byte, perm os.FileMode) error {
+	if name == "-" {
+		_, err := os.Stdout.Write(b)
+		return err
+	}
+	return os.WriteFile(name, b, perm)
 }
 
 func sizeText(gb float64) string {
@@ -121,43 +151,121 @@ func sizeText(gb float64) string {
 	return fmt.Sprintf("%.1f GB", gb)
 }
 
-func summarize(arts []*Artifact, out string) {
+// oneLine collapses whitespace in server- or AI-supplied text, so that it can't
+// break out of a table row or a comment.
+func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+// row is one table line. Every column but the comment is a single word, so the
+// table can be split on whitespace; "-" marks an empty one.
+type row struct{ action, gb, model, why, other, comment string }
+
+// rows returns one row per registration of a. Shared weights are sized on the
+// first row only, so the GB column can be summed.
+func (a *Artifact) rows() []row {
+	first := row{a.action(), "-", a.IDs[0], a.Why, a.Other, a.Comment}
+	if a.SizeGB > 0 {
+		first.gb = fmt.Sprintf("%.1f", a.SizeGB)
+	}
+	if !a.Delete {
+		var notes []string
+		if a.modified() {
+			// Where it came from says more than how it ranked, except that
+			// being in use must stay visible.
+			if a.Protected {
+				notes = append(notes, a.Why)
+			}
+			first.why, first.other = "based-on", a.DerivedFrom
+			if a.Summary != "" {
+				notes = append(notes, a.Summary)
+			}
+		} else if a.Comment != "" {
+			notes = append(notes, a.Comment)
+		}
+		if a.CardError != "" {
+			notes = append(notes, "no lineage: "+a.CardError)
+		}
+		first.comment = strings.Join(notes, "; ")
+	}
+	out := []row{first}
+	for _, id := range a.IDs[1:] {
+		out = append(out, row{first.action, "-", id, "same-weights", a.IDs[0], ""})
+	}
+	return out
+}
+
+// table lists deletions, then suggestions, then kept models: those with
+// something to say about their card, or every one if all is set. A positive
+// width fits the table to a terminal of that size; see fit.
+func table(arts []*Artifact, all bool, width int) []byte {
+	var buf bytes.Buffer
+	tw := tabwriter.NewWriter(&buf, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "ACTION\tGB\tMODEL\tWHY\tOTHER\tCOMMENT")
+	for _, action := range []string{"delete", "suggest", "keep"} {
+		for _, a := range arts {
+			if a.action() != action || (action == "keep" && !all && !a.modified() && a.CardError == "") {
+				continue
+			}
+			for _, r := range a.rows() {
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", r.action, r.gb, oneLine(r.model),
+					cmp.Or(r.why, "-"), cmp.Or(oneLine(r.other), "-"), cmp.Or(oneLine(r.comment), "-"))
+			}
+		}
+	}
+	tw.Flush() // a bytes.Buffer can't fail
+	if width <= 0 {
+		return buf.Bytes()
+	}
+	return []byte(fit(buf.String(), width))
+}
+
+// minComment is the narrowest comment column worth reading.
+const minComment = 50
+
+// fit cuts lines to width. If that would leave too little of the comment
+// column, comments move to an indented line of their own.
+func fit(tbl string, width int) string {
+	header, _, _ := strings.Cut(tbl, "\n")
+	col := strings.Index(header, "COMMENT")
+	below := width-col < minComment
+	var b strings.Builder
+	for i, l := range strings.Split(strings.TrimSuffix(tbl, "\n"), "\n") {
+		r := []rune(l)
+		if !below || len(r) < col {
+			b.WriteString(truncate(l, width) + "\n")
+			continue
+		}
+		b.WriteString(truncate(strings.TrimRight(string(r[:col]), " "), width) + "\n")
+		if c := string(r[col:]); i > 0 && c != "-" {
+			b.WriteString(truncate("        "+c, width) + "\n")
+		}
+	}
+	return b.String()
+}
+
+func totals(arts []*Artifact) string {
 	var del, ai int
 	var gb float64
 	for _, a := range arts {
-		switch {
-		case a.FromAI:
+		switch a.action() {
+		case "suggest":
 			ai++
-			fmt.Printf("suggest  %s (%s)\n         %s\n", strings.Join(a.IDs, ", "), sizeText(a.SizeGB), a.Reason)
-		case a.Delete:
+		case "delete":
 			del++
 			gb += a.SizeGB
-			fmt.Printf("delete   %s (%s)\n         %s\n", strings.Join(a.IDs, ", "), sizeText(a.SizeGB), a.Reason)
-		case len(a.IDs) > 1:
-			fmt.Printf("shared   %s\n         same weights; removing one frees no space\n", strings.Join(a.IDs, ", "))
 		}
 	}
-	for _, a := range arts {
-		if a.modified() && !a.Delete {
-			fmt.Printf("based on %s\n         %s: %s\n", a.DerivedFrom, strings.Join(a.IDs, ", "),
-				cmp.Or(truncate(a.Summary, 200), "(no description found)"))
-		}
-	}
-	fmt.Printf("\n%d of %d local models redundant, up to %.1f GB reclaimable", del, len(arts), gb)
+	s := fmt.Sprintf("%d of %d local models redundant, up to %.1f GB reclaimable", del, len(arts), gb)
 	if ai > 0 {
-		fmt.Printf(", plus %d AI suggestion(s)", ai)
+		s += fmt.Sprintf(", plus %d AI suggestion(s)", ai)
 	}
-	fmt.Printf("\nreview %s before running it\n", out)
+	return s
 }
 
 func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-// comment keeps server- or AI-supplied text on a single comment line.
-func comment(s string) string {
-	return "# " + strings.Join(strings.Fields(s), " ") + "\n"
-}
+func comment(s string) string { return "# " + oneLine(s) + "\n" }
 
 // script renders the delete commands. They are pinned to the audited server,
 // and AI suggestions are commented out so each needs a deliberate opt-in.
@@ -178,7 +286,7 @@ func script(arts []*Artifact, u *url.URL) []byte {
 		if !a.Delete {
 			continue
 		}
-		b.WriteString("\n" + comment(fmt.Sprintf("%s, %s: %s", a.Family, sizeText(a.SizeGB), a.Reason)))
+		b.WriteString("\n" + comment(fmt.Sprintf("%s, %s: %s", a.Family, sizeText(a.SizeGB), strings.TrimSuffix(a.Why+" "+a.Other+": "+a.Comment, ": "))))
 		for _, id := range a.IDs {
 			line := "lemonade delete " + shellQuote(id)
 			if a.FromAI {

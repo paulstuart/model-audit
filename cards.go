@@ -204,7 +204,7 @@ func truncate(s string, n int) string {
 	if len(r) <= n {
 		return s
 	}
-	return strings.TrimSpace(string(r[:n-1])) + "…"
+	return strings.TrimRight(string(r[:n-1]), " ") + "…"
 }
 
 // lineage follows base_model links from repo. Steps that keep the model's name
@@ -235,11 +235,10 @@ func (s *cardStore) lineage(ctx context.Context, repo string) (origin, derivedFr
 	return "", "", errors.New("base_model links of " + repo + " loop or are too deep")
 }
 
-// addCards fills in the card fields of every artifact that has a repository and
-// returns how many cards or lineages could not be read.
-func addCards(ctx context.Context, s *cardStore, arts []*Artifact) (missing int) {
+// addCards fills in the card fields of every artifact that has a repository.
+// A card that can't be read is recorded on its artifact, not returned.
+func addCards(ctx context.Context, s *cardStore, arts []*Artifact) {
 	var wg sync.WaitGroup
-	var mu sync.Mutex
 	sem := make(chan struct{}, cardFetches)
 	for _, a := range arts {
 		if !repoRe.MatchString(a.Repo) {
@@ -256,14 +255,11 @@ func addCards(ctx context.Context, s *cardStore, arts []*Artifact) (missing int)
 				a.Origin, a.DerivedFrom, err = s.lineage(ctx, a.Repo)
 			}
 			if err != nil {
-				mu.Lock()
-				missing++
-				mu.Unlock()
+				a.CardError = err.Error()
 			}
 		}()
 	}
 	wg.Wait()
-	return missing
 }
 
 func newCardStore(hubDir string) (*cardStore, error) {
