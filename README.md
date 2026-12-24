@@ -20,6 +20,8 @@ $EDITOR delete-obsolete.sh    # remove anything you want to keep
 | `-json` | | Also write every verdict, including the reason for keeping a model |
 | `-ignore-recipe` | `false` | Let a model on one engine (recipe) replace one on another |
 | `-ai` | | Ask this already loaded model for cross-family suggestions |
+| `-cards` | `false` | Read model cards for lineage and purpose |
+| `-hub-dir` | `/var/lib/lemonade/.cache/huggingface/hub` | Where to look for cards before fetching them |
 | `-timeout` | `10m` | Overall time limit |
 
 The generated script needs the `lemonade` CLI.
@@ -44,6 +46,18 @@ These are never marked:
 Registrations that use the same weights are kept or deleted together. Lemonade keeps a file while another downloaded model needs it, so deleting only one of them frees no space. The summary lists them as `shared`.
 
 Sizes come from the server and are upper bounds: auxiliary files such as a vision projector may be shared with a model you keep.
+
+## Model cards
+
+With `-cards`, the audit reads each model's README. It looks in Lemonade's hub cache first, then fetches the card from Hugging Face and caches it for 30 days in your user cache directory. Fetching tells Hugging Face which repositories you look up, so this is off by default. No token is sent, so cards of gated models may be unavailable.
+
+Cards are used in three ways:
+
+- The `base_model` links are followed to the original. Two models with the same name but different origins are no longer compared.
+- Kept models that someone else built on a differently named base are listed with that base and the first paragraph of their card. These are mostly fine-tunes and merged adapters, but also some conversions for other engines.
+- The AI pass gets the base model and a short card excerpt for those same models.
+
+Cards can prevent a deletion but never cause one through the rules above. Differently named models stay separate even if a card calls one a quantization of the other, because those tags are often wrong. Descriptions are the authors' own claims.
 
 ## AI pass
 

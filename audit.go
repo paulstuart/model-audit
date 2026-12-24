@@ -96,7 +96,20 @@ type Artifact struct {
 	FromAI       bool     `json:"from_ai,omitempty"`
 	Reason       string   `json:"reason"`
 
+	// From the checkpoint and, with -cards, the model card.
+	Repo        string `json:"repo,omitempty"`
+	Origin      string `json:"origin,omitempty"`       // model this is a packaging of
+	DerivedFrom string `json:"derived_from,omitempty"` // differently named model it builds on
+	Summary     string `json:"summary,omitempty"`
+
 	bits float64
+}
+
+// modified reports whether someone other than the base model's publisher made
+// this. A publisher's own steps, such as Foo-Base to Foo, aren't of interest.
+func (a *Artifact) modified() bool {
+	return a.DerivedFrom != "" &&
+		!strings.EqualFold(path.Dir(a.DerivedFrom), path.Dir(a.Origin))
 }
 
 func addUnique(s []string, v string) []string {
@@ -125,7 +138,8 @@ func collect(models []Model, loaded map[string]bool) []*Artifact {
 		family, quant, key := identity(m.Checkpoint)
 		a := byKey[key]
 		if a == nil {
-			a = &Artifact{Family: family, Quant: quant, bits: quantBits[quant]}
+			repo, _, _ := strings.Cut(m.Checkpoint, ":")
+			a = &Artifact{Repo: repo, Family: family, Quant: quant, bits: quantBits[quant]}
 			byKey[key] = a
 			out = append(out, a)
 		}
@@ -159,6 +173,9 @@ func superset(a, b []string) bool {
 
 // covers reports whether a is at least as good as b in every respect we know.
 func covers(a, b *Artifact, ignoreRecipe bool) bool {
+	if a.Origin != "" && b.Origin != "" && a.Origin != b.Origin {
+		return false // same name, different model
+	}
 	return a.bits > 0 && b.bits > 0 && a.bits >= b.bits &&
 		a.Context >= b.Context &&
 		superset(a.Capabilities, b.Capabilities) &&

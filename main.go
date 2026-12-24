@@ -6,6 +6,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"flag"
@@ -33,6 +34,8 @@ func run(ctx context.Context) error {
 	jsonOut := flag.String("json", "", "also write every verdict to this JSON file")
 	ignoreRecipe := flag.Bool("ignore-recipe", false, "let a model on one engine replace one on another")
 	aiModel := flag.String("ai", "", "ask this already loaded model for cross-family suggestions")
+	cards := flag.Bool("cards", false, "read model cards for lineage and purpose, fetching missing ones from Hugging Face")
+	hubDir := flag.String("hub-dir", "/var/lib/lemonade/.cache/huggingface/hub", "Hugging Face hub cache to look for cards in first")
 	timeout := flag.Duration("timeout", 10*time.Minute, "overall time limit")
 	flag.Parse()
 	if flag.NArg() > 0 {
@@ -70,6 +73,15 @@ func run(ctx context.Context) error {
 	}
 
 	arts := collect(models, loaded)
+	if *cards {
+		store, err := newCardStore(*hubDir)
+		if err != nil {
+			return err
+		}
+		if n := addCards(ctx, store, arts); n > 0 {
+			fmt.Printf("card or lineage unavailable for %d model(s); see \"origin\" in the -json report\n", n)
+		}
+	}
 	analyze(arts, *ignoreRecipe)
 	if *aiModel != "" {
 		// Asking for an unloaded model would make the server load it, possibly
@@ -123,6 +135,12 @@ func summarize(arts []*Artifact, out string) {
 			fmt.Printf("delete   %s (%s)\n         %s\n", strings.Join(a.IDs, ", "), sizeText(a.SizeGB), a.Reason)
 		case len(a.IDs) > 1:
 			fmt.Printf("shared   %s\n         same weights; removing one frees no space\n", strings.Join(a.IDs, ", "))
+		}
+	}
+	for _, a := range arts {
+		if a.modified() && !a.Delete {
+			fmt.Printf("based on %s\n         %s: %s\n", a.DerivedFrom, strings.Join(a.IDs, ", "),
+				cmp.Or(truncate(a.Summary, 200), "(no description found)"))
 		}
 	}
 	fmt.Printf("\n%d of %d local models redundant, up to %.1f GB reclaimable", del, len(arts), gb)
