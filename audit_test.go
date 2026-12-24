@@ -2,7 +2,9 @@ package main
 
 import (
 	"net/url"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -133,7 +135,7 @@ func TestScript(t *testing.T) {
 		{IDs: []string{"kept"}},
 	}, u))
 	for _, want := range []string{"LEMONADE_HOST='box' LEMONADE_PORT='9000'",
-		`lemonade delete 'it'\''s; rm x'`, "\n# lemonade delete 'ai'\n"} {
+		`remove 'it'\''s; rm x'`, "\n# remove 'ai'\n"} {
 		if !strings.Contains(s, want) {
 			t.Errorf("missing %q in:\n%s", want, s)
 		}
@@ -192,5 +194,44 @@ func TestCompare(t *testing.T) {
 func TestTruncateKeepsIndent(t *testing.T) {
 	if got, want := truncate("    ab cdef", 8), "    ab…"; got != want {
 		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+// TestScriptSkipsLoaded runs the script against a stand-in lemonade command.
+func TestScriptSkipsLoaded(t *testing.T) {
+	u, _ := url.Parse("http://box:9000")
+	s := script([]*Artifact{
+		{IDs: []string{"one", "two"}, Delete: true},
+		{IDs: []string{"twin", "busy"}, Delete: true},
+		{IDs: []string{"bus"}, Delete: true}, // prefix of a loaded name
+	}, u)
+	for name, tc := range map[string]struct {
+		status  string
+		want    string
+		wantErr bool
+	}{
+		"one loaded":  {status: `echo '{"models": [{"model_name": "busy"}]}'`, want: "one two bus "},
+		"none loaded": {status: `echo '{"models": []}'`, want: "one two twin busy bus "},
+		"server down": {status: "exit 1", wantErr: true},
+		"bad status":  {status: "echo hello", wantErr: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			log := filepath.Join(dir, "deleted")
+			fake := "#!/bin/sh\ncase $1 in\nstatus) " + tc.status + " ;;\ndelete) printf '%s ' \"$2\" >>'" + log + "' ;;\nesac\n"
+			if err := os.WriteFile(filepath.Join(dir, "lemonade"), []byte(fake), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command("sh", "-c", string(s), "script", "--yes")
+			cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
+			out, err := cmd.CombinedOutput()
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err %v, output:\n%s", err, out)
+			}
+			got, _ := os.ReadFile(log)
+			if string(got) != tc.want {
+				t.Errorf("deleted %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

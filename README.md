@@ -26,7 +26,7 @@ $EDITOR cleanup.sh            # remove anything you want to keep
 | `-hub-dir` | `/var/lib/lemonade/.cache/huggingface/hub` | Where to look for cards before fetching them |
 | `-timeout` | `10m` | Overall time limit |
 
-The generated script needs the `lemonade` CLI.
+The generated script needs the `lemonade` CLI. Before each deletion it checks what is loaded: it skips models in use, and stops if it can't get the server's status.
 
 ### Output
 
