@@ -2,6 +2,12 @@
 
 Finds redundant models on a [Lemonade](https://lemonade-server.ai) server and lists them, or writes a shell script of delete commands for you to review. It never deletes anything itself.
 
+## Safety
+
+`model-audit` has no code that deletes models. It reads the model list and what's loaded from Lemonade, and prints or writes the results. Models are only deleted if you run the generated script yourself, with `--yes`.
+
+It writes only the files you name with `-out` and `-json`, replacing any that exist, and a cache of model cards if you use `-cards`. With `-ai`, it also sends a chat request to a model that's already loaded.
+
 ## Usage
 
 ```sh
